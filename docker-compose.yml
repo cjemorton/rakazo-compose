@@ -79,8 +79,11 @@ services:
     image: ghcr.io/elie222/rakazo/app:${RAKAZO_IMAGE_TAG:-v0.42.0}
     restart: "no"
     logging: *logging
-    command: ["pnpm", "--filter", "@rakazo/db", "migrate:deploy"]
-    environment: *app-environment
+    working_dir: /app/apps/api
+    command: ["pnpm", "db:deploy"]
+    environment:
+      DATABASE_URL: postgres://rakazo_app:${POSTGRES_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-rakazo}
+      DATABASE_MIGRATION_URL: postgres://${POSTGRES_USER:-rakazo}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-rakazo}
     depends_on:
       postgres:
         condition: service_healthy
@@ -94,6 +97,7 @@ services:
     logging: *logging
     command: ["node", "--enable-source-maps", "dist/index.js"]
     working_dir: /app/apps/api
+    stop_grace_period: 30s
     init: true
     security_opt:
       - no-new-privileges:true
@@ -125,8 +129,9 @@ services:
     image: ghcr.io/elie222/rakazo/app:${RAKAZO_IMAGE_TAG:-v0.42.0}
     restart: unless-stopped
     logging: *logging
-    command: ["node", "--enable-source-maps", "dist/index.js"]
+    command: ["node", "--enable-source-maps", "--max-semi-space-size=64", "dist/index.js"]
     working_dir: /app/apps/worker
+    stop_grace_period: 50m
     init: true
     security_opt:
       - no-new-privileges:true
