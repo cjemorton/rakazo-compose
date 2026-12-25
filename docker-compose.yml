@@ -1,0 +1,208 @@
+# Rakazo self-host (production) - managed by Coolify on v41668
+# Trimmed from upstream infra/compose/docker-compose.images.yml:
+#   - core services only (postgres, data-init, migrate, api, worker, web, supervisor)
+#   - optional profiles (tailscale-ingress, tailscale, updater) removed
+#   - single published port: web on 127.0.0.1:5173
+name: rakazo
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-app-environment: &app-environment
+  NODE_ENV: production
+  DATABASE_URL: postgres://rakazo_app:${POSTGRES_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-rakazo}
+  DATABASE_MIGRATION_URL: postgres://${POSTGRES_USER:-rakazo}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-rakazo}
+  DATA_DIR: /data
+  ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+  MASTER_KEY_PROVIDER: local
+  SECRET_STORE: ${SECRET_STORE:-encrypted}
+  CONTENT_ENCRYPTION: ${CONTENT_ENCRYPTION:-on}
+  BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET}
+  BETTER_AUTH_URL: ${BETTER_AUTH_URL}
+  API_URL: ${API_URL}
+  WEB_ORIGIN: ${WEB_ORIGIN}
+  RAKAZO_EXTRA_AUTH_ORIGINS: ${RAKAZO_EXTRA_AUTH_ORIGINS:-}
+  SIGNUPS_ENABLED: ${SIGNUPS_ENABLED:-true}
+  WAKEUP_DRIVER: graphile
+  AGENT_RUNTIME: pi
+  SANDBOX_PROVIDER: ${SANDBOX_PROVIDER:-docker}
+  SANDBOX_SUPERVISOR_URL: http://supervisor:7091
+  SANDBOX_SUPERVISOR_TOKEN: ${SANDBOX_SUPERVISOR_TOKEN}
+  SCREEN_PROXY_SECRET: ${SCREEN_PROXY_SECRET}
+  RAKAZO_COMPUTER_MEMORY: ${RAKAZO_COMPUTER_MEMORY:-1536m}
+  RAKAZO_COMPUTER_CPUS: ${RAKAZO_COMPUTER_CPUS:-1}
+  RAKAZO_COMPUTER_PIDS_LIMIT: ${RAKAZO_COMPUTER_PIDS_LIMIT:-512}
+  SANDBOX_MAX_COMPUTERS_PER_USER: ${SANDBOX_MAX_COMPUTERS_PER_USER:-1}
+  RAKAZO_DEPLOY_MIN_FREE_GB: ${RAKAZO_DEPLOY_MIN_FREE_GB:-5}
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  LOG_FORMAT: json
+  RAKAZO_HOST: ${RAKAZO_HOST:-rakazo.mrnet.work}
+  RAKAZO_ALLOWED_HOSTS: ${RAKAZO_ALLOWED_HOSTS:-rakazo.mrnet.work}
+  MAX_UPLOAD_SIZE_MB: ${MAX_UPLOAD_SIZE_MB:-10}
+
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    logging: *logging
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    mem_limit: ${POSTGRES_MEMORY_LIMIT:-1g}
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-rakazo}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-rakazo}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-rakazo} -d ${POSTGRES_DB:-rakazo}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  data-init:
+    image: busybox:1
+    command: ["find", "/data", "!", "(", "-user", "1000", "-group", "1000", ")", "-exec", "chown", "-h", "1000:1000", "{}", "+"]
+    network_mode: none
+    restart: "no"
+    logging: *logging
+    volumes:
+      - appdata:/data
+
+  migrate:
+    image: ghcr.io/elie222/rakazo/app:${RAKAZO_IMAGE_TAG:-v0.42.0}
+    restart: "no"
+    logging: *logging
+    command: ["pnpm", "--filter", "@rakazo/db", "migrate:deploy"]
+    environment: *app-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - data
+      - app
+
+  api:
+    image: ghcr.io/elie222/rakazo/app:${RAKAZO_IMAGE_TAG:-v0.42.0}
+    restart: unless-stopped
+    logging: *logging
+    command: ["node", "--enable-source-maps", "dist/index.js"]
+    working_dir: /app/apps/api
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: ${RAKAZO_API_MEMORY_LIMIT:-1024m}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      <<: *app-environment
+      API_HOST: "0.0.0.0"
+    volumes:
+      - appdata:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - app
+      - data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3100/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+  worker:
+    image: ghcr.io/elie222/rakazo/app:${RAKAZO_IMAGE_TAG:-v0.42.0}
+    restart: unless-stopped
+    logging: *logging
+    command: ["node", "--enable-source-maps", "dist/index.js"]
+    working_dir: /app/apps/worker
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: ${RAKAZO_WORKER_MEMORY_LIMIT:-1024m}
+    environment: *app-environment
+    volumes:
+      - appdata:/data
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - app
+      - data
+
+  web:
+    image: ghcr.io/elie222/rakazo/app:${RAKAZO_IMAGE_TAG:-v0.42.0}
+    restart: unless-stopped
+    logging: *logging
+    working_dir: /app/apps/web
+    command: ["node_modules/.bin/vite", "preview", "--host", "0.0.0.0", "--port", "5173"]
+    volumes:
+      - webassets:/app/apps/web/asset-archive
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: ${RAKAZO_WEB_MEMORY_LIMIT:-512m}
+    environment:
+      NODE_ENV: production
+      RAYON_NUM_THREADS: "4"
+      API_PROXY_TARGET: http://api:3100
+      RAKAZO_HOST: ${RAKAZO_HOST:-rakazo.mrnet.work}
+      RAKAZO_ALLOWED_HOSTS: ${RAKAZO_ALLOWED_HOSTS:-rakazo.mrnet.work}
+      SCREEN_PROXY_SECRET: ${SCREEN_PROXY_SECRET}
+      RAKAZO_IMAGE_TAG: latest
+    ports:
+      - "127.0.0.1:${RAKAZO_WEB_PORT:-5173}:5173"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - app
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5173').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+  supervisor:
+    image: ghcr.io/elie222/rakazo/app:${RAKAZO_IMAGE_TAG:-v0.42.0}
+    restart: unless-stopped
+    logging: *logging
+    command: ["pnpm", "--filter", "@rakazo/sandbox-supervisor", "start"]
+    init: true
+    user: root
+    security_opt:
+      - no-new-privileges:true
+      - label=disable
+    pids_limit: 256
+    mem_limit: ${RAKAZO_SUPERVISOR_MEMORY_LIMIT:-512m}
+    environment: *app-environment
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - appdata:/data
+    networks:
+      - control
+
+volumes:
+  pgdata:
+  appdata:
+  webassets:
+
+networks:
+  control:
+  app:
+  data:
+    internal: true
